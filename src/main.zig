@@ -9,13 +9,16 @@
 //! https://eprint.iacr.org/2023/794
 
 const std = @import("std");
+const builtin = @import("builtin");
 const crypto = std.crypto;
 const mem = std.mem;
-const assert = std.debug.assert;
 const AuthenticationError = crypto.errors.AuthenticationError;
 
 const AesBlock = crypto.core.aes.Block;
 const AesBlockVec = crypto.core.aes.BlockVec;
+
+const aarch64 = @import("aarch64.zig");
+const use_aarch64 = builtin.cpu.arch == .aarch64 and crypto.core.aes.has_hardware_support;
 
 const rc_bytes = blk: {
     const ints = [15]u128{
@@ -28,7 +31,102 @@ const rc_bytes = blk: {
     break :blk bytes;
 };
 
+const rc_bytes256 = rc_bytes[0..10];
+
 const zero_block_bytes: [16]u8 = @splat(0);
+
+fn aarch64Lanes(state: anytype, comptime f: anytype, comptime rcs: []const [16]u8) @TypeOf(state) {
+    const B = @TypeOf(state[0]);
+    if (B == AesBlock) return f(state, rcs);
+    var out: @TypeOf(state) = undefined;
+    inline for (0..B.block_length / 16) |j| {
+        var lane: [state.len]AesBlock = undefined;
+        inline for (0..state.len) |i| lane[i] = state[i].repr[j];
+        const permuted = f(lane, rcs);
+        inline for (0..state.len) |i| out[i].repr[j] = permuted[i];
+    }
+    return out;
+}
+
+fn splatBlock(comptime B: type, bytes: *const [16]u8) B {
+    var repeated: [B.block_length]u8 = undefined;
+    inline for (0..B.block_length / 16) |i| {
+        repeated[i * 16 ..][0..16].* = bytes.*;
+    }
+    return B.fromBytes(&repeated);
+}
+
+// The state is passed by value on purpose, behind a pointer it goes through memory between rounds.
+fn permute512(comptime B: type, state: [4]B) [4]B {
+    if (use_aarch64) return aarch64Lanes(state, aarch64.permute512, &rc_bytes);
+    const zero = splatBlock(B, &zero_block_bytes);
+    var x0, var x1, var x2, var x3 = state;
+    inline for (rc_bytes) |rc| {
+        const y0 = x0.encrypt(x1);
+        const y1 = x2.encryptLast(splatBlock(B, &rc)).encrypt(zero);
+        const y2 = x2.encrypt(x3);
+        const y3 = x0.encryptLast(zero);
+        x0 = y0;
+        x1 = y1;
+        x2 = y2;
+        x3 = y3;
+    }
+    return .{ x0, x1, x2, x3 };
+}
+
+fn inversePermute512(comptime B: type, state: [4]B) [4]B {
+    if (use_aarch64) return aarch64Lanes(state, aarch64.inversePermute512, &rc_bytes);
+    const zero = splatBlock(B, &zero_block_bytes);
+    var x0, var x1, var x2, var x3 = state;
+    var imc_x0 = x0.invMixColumns();
+    var imc_x1 = x1.invMixColumns();
+    inline for (0..rc_bytes.len) |i| {
+        const rc = splatBlock(B, &rc_bytes[rc_bytes.len - 1 - i]);
+        const y2 = imc_x1.decryptLast(rc).decryptLast(zero);
+        const y3 = y2.encrypt(x2);
+        if (i < rc_bytes.len - 1) {
+            imc_x1 = x3.xorBlocks(imc_x0);
+        }
+        if (i < rc_bytes.len - 2) {
+            imc_x0 = x3.decrypt(zero);
+        } else {
+            const y0 = x3.decryptLast(zero);
+            if (i == rc_bytes.len - 1) {
+                x1 = y0.encrypt(x0);
+            }
+            x0 = y0;
+        }
+        x2 = y2;
+        x3 = y3;
+    }
+    return .{ x0, x1, x2, x3 };
+}
+
+fn permute256(comptime B: type, state: [2]B) [2]B {
+    if (use_aarch64) return aarch64Lanes(state, aarch64.permute256, rc_bytes256);
+    const zero = splatBlock(B, &zero_block_bytes);
+    var x0, var x1 = state;
+    inline for (rc_bytes256) |rc| {
+        const y0 = x0.encrypt(splatBlock(B, &rc)).encrypt(x1);
+        const y1 = x0.encryptLast(zero);
+        x0 = y0;
+        x1 = y1;
+    }
+    return .{ x0, x1 };
+}
+
+fn inversePermute256(comptime B: type, state: [2]B) [2]B {
+    if (use_aarch64) return aarch64Lanes(state, aarch64.inversePermute256, rc_bytes256);
+    const zero = splatBlock(B, &zero_block_bytes);
+    var x0, var x1 = state;
+    inline for (0..rc_bytes256.len) |i| {
+        const y0 = x1.decryptLast(zero);
+        const y1 = y0.encrypt(splatBlock(B, &rc_bytes256[rc_bytes256.len - 1 - i])).encrypt(x0);
+        x0 = y0;
+        x1 = y1;
+    }
+    return .{ x0, x1 };
+}
 
 pub const och = @import("och.zig");
 pub const AreionOCH = och.AreionOCH;
@@ -50,15 +148,6 @@ pub fn Areion512Vec(comptime count: usize) type {
         pub const digest_length = Areion512.digest_length * count;
 
         blocks: [4]BlockVec,
-
-        fn broadcast(block: AesBlock) BlockVec {
-            const single = block.toBytes();
-            var repeated: [16 * count]u8 = undefined;
-            inline for (0..count) |i| {
-                repeated[i * 16 ..][0..16].* = single;
-            }
-            return BlockVec.fromBytes(&repeated);
-        }
 
         /// Creates a vectorized state from concatenated byte arrays.
         /// Input should contain `count` consecutive 64-byte blocks.
@@ -107,76 +196,14 @@ pub fn Areion512Vec(comptime count: usize) type {
             };
         }
 
-        fn round(x0: *BlockVec, x1: *BlockVec, x2: *BlockVec, x3: *BlockVec, rc_vec: BlockVec, rc1_vec: BlockVec) void {
-            const orig_x0 = x0.*;
-            const orig_x2 = x2.*;
-            x1.* = orig_x0.encrypt(x1.*);
-            x3.* = orig_x2.encrypt(x3.*);
-            x0.* = orig_x0.encryptLast(rc1_vec);
-            x2.* = orig_x2.encryptLast(rc_vec).encrypt(rc1_vec);
-        }
-
         /// Applies the 15-round Areion512 permutation to all parallel states.
         pub fn permute(state: *State) void {
-            var rcs: [rc_bytes.len]BlockVec = undefined;
-            for (&rcs, rc_bytes) |*rc, b| {
-                rc.* = broadcast(AesBlock.fromBytes(&b));
-            }
-            const rc1_vec = broadcast(AesBlock.fromBytes(&zero_block_bytes));
-
-            var i: usize = 0;
-            while (i < 12) : (i += 4) {
-                round(&state.blocks[0], &state.blocks[1], &state.blocks[2], &state.blocks[3], rcs[i + 0], rc1_vec);
-                round(&state.blocks[1], &state.blocks[2], &state.blocks[3], &state.blocks[0], rcs[i + 1], rc1_vec);
-                round(&state.blocks[2], &state.blocks[3], &state.blocks[0], &state.blocks[1], rcs[i + 2], rc1_vec);
-                round(&state.blocks[3], &state.blocks[0], &state.blocks[1], &state.blocks[2], rcs[i + 3], rc1_vec);
-            }
-
-            round(&state.blocks[0], &state.blocks[1], &state.blocks[2], &state.blocks[3], rcs[12], rc1_vec);
-            round(&state.blocks[1], &state.blocks[2], &state.blocks[3], &state.blocks[0], rcs[13], rc1_vec);
-            round(&state.blocks[2], &state.blocks[3], &state.blocks[0], &state.blocks[1], rcs[14], rc1_vec);
-
-            const temp = state.blocks[0];
-            state.blocks[0] = state.blocks[3];
-            state.blocks[3] = state.blocks[2];
-            state.blocks[2] = state.blocks[1];
-            state.blocks[1] = temp;
+            state.blocks = permute512(BlockVec, state.blocks);
         }
 
         /// Applies the inverse of the Areion512 permutation.
         pub fn inversePermute(state: *State) void {
-            const temp = state.blocks[0];
-            state.blocks[0] = state.blocks[1];
-            state.blocks[1] = state.blocks[2];
-            state.blocks[2] = state.blocks[3];
-            state.blocks[3] = temp;
-
-            var rcs: [rc_bytes.len]BlockVec = undefined;
-            for (&rcs, rc_bytes) |*rc, b| {
-                rc.* = broadcast(AesBlock.fromBytes(&b));
-            }
-            const rc1_vec = broadcast(AesBlock.fromBytes(&zero_block_bytes));
-
-            const invRound = struct {
-                fn f(x0: *BlockVec, x1: *BlockVec, x2: *BlockVec, x3: *BlockVec, rc_vec: BlockVec, zero_vec: BlockVec) void {
-                    x0.* = x0.decryptLast(zero_vec);
-                    x2.* = x2.invMixColumns().decryptLast(rc_vec).decryptLast(zero_vec);
-                    x1.* = x0.encrypt(x1.*);
-                    x3.* = x2.encrypt(x3.*);
-                }
-            }.f;
-
-            invRound(&state.blocks[2], &state.blocks[3], &state.blocks[0], &state.blocks[1], rcs[14], rc1_vec);
-            invRound(&state.blocks[1], &state.blocks[2], &state.blocks[3], &state.blocks[0], rcs[13], rc1_vec);
-            invRound(&state.blocks[0], &state.blocks[1], &state.blocks[2], &state.blocks[3], rcs[12], rc1_vec);
-
-            var i: usize = 0;
-            while (i < 12) : (i += 4) {
-                invRound(&state.blocks[3], &state.blocks[0], &state.blocks[1], &state.blocks[2], rcs[11 - i], rc1_vec);
-                invRound(&state.blocks[2], &state.blocks[3], &state.blocks[0], &state.blocks[1], rcs[10 - i], rc1_vec);
-                invRound(&state.blocks[1], &state.blocks[2], &state.blocks[3], &state.blocks[0], rcs[9 - i], rc1_vec);
-                invRound(&state.blocks[0], &state.blocks[1], &state.blocks[2], &state.blocks[3], rcs[8 - i], rc1_vec);
-            }
+            state.blocks = inversePermute512(BlockVec, state.blocks);
         }
     };
 }
@@ -197,15 +224,6 @@ pub fn Areion256Vec(comptime count: usize) type {
         pub const digest_length = Areion256.digest_length * count;
 
         blocks: [2]BlockVec,
-
-        fn broadcast(block: AesBlock) BlockVec {
-            const single = block.toBytes();
-            var repeated: [16 * count]u8 = undefined;
-            inline for (0..count) |i| {
-                repeated[i * 16 ..][0..16].* = single;
-            }
-            return BlockVec.fromBytes(&repeated);
-        }
 
         /// Creates a vectorized state from concatenated byte arrays.
         /// Input should contain `count` consecutive 32-byte blocks.
@@ -248,52 +266,12 @@ pub fn Areion256Vec(comptime count: usize) type {
 
         /// Applies the 10-round Areion256 permutation to all parallel states.
         pub fn permute(state: *State) void {
-            var rcs: [10]BlockVec = undefined;
-            for (&rcs, rc_bytes[0..10]) |*rc, b| {
-                rc.* = broadcast(AesBlock.fromBytes(&b));
-            }
-            const rc1_vec = broadcast(AesBlock.fromBytes(&zero_block_bytes));
-
-            inline for (rcs, 0..) |rc_vec, r| {
-                if (r % 2 == 0) {
-                    const new_x1 = state.blocks[0].encrypt(rc_vec).encrypt(state.blocks[1]);
-                    const new_x0 = state.blocks[0].encryptLast(rc1_vec);
-                    state.blocks[0] = new_x0;
-                    state.blocks[1] = new_x1;
-                } else {
-                    const new_x0 = state.blocks[1].encrypt(rc_vec).encrypt(state.blocks[0]);
-                    const new_x1 = state.blocks[1].encryptLast(rc1_vec);
-                    state.blocks[0] = new_x0;
-                    state.blocks[1] = new_x1;
-                }
-            }
+            state.blocks = permute256(BlockVec, state.blocks);
         }
 
         /// Applies the inverse of the Areion256 permutation.
         pub fn inversePermute(state: *State) void {
-            var rcs: [10]BlockVec = undefined;
-            for (&rcs, rc_bytes[0..10]) |*rc, b| {
-                rc.* = broadcast(AesBlock.fromBytes(&b));
-            }
-            const rc1_vec = broadcast(AesBlock.fromBytes(&zero_block_bytes));
-
-            var round_idx: usize = 0;
-            while (round_idx < 10) : (round_idx += 2) {
-                {
-                    const rc_vec = rcs[9 - round_idx];
-                    const new_x1 = state.blocks[1].decryptLast(rc1_vec);
-                    const new_x0 = new_x1.encrypt(rc_vec).encrypt(state.blocks[0]);
-                    state.blocks[0] = new_x0;
-                    state.blocks[1] = new_x1;
-                }
-                {
-                    const rc_vec = rcs[8 - round_idx];
-                    const new_x0 = state.blocks[0].decryptLast(rc1_vec);
-                    const new_x1 = new_x0.encrypt(rc_vec).encrypt(state.blocks[1]);
-                    state.blocks[0] = new_x0;
-                    state.blocks[1] = new_x1;
-                }
-            }
+            state.blocks = inversePermute256(BlockVec, state.blocks);
         }
     };
 }
@@ -356,21 +334,8 @@ pub const Areion512 = struct {
 
     /// XORs input bytes into the rate portion of the state.
     pub fn absorb(d: *Areion512, bytes: [32]u8) void {
-        const block0_bytes = d.blocks[0].toBytes();
-        const block1_bytes = d.blocks[1].toBytes();
-
-        var new_block0_bytes: [16]u8 = undefined;
-        var new_block1_bytes: [16]u8 = undefined;
-
-        inline for (block0_bytes, new_block0_bytes[0..], bytes[0..16]) |old, *new, input| {
-            new.* = old ^ input;
-        }
-        inline for (block1_bytes, new_block1_bytes[0..], bytes[16..32]) |old, *new, input| {
-            new.* = old ^ input;
-        }
-
-        d.blocks[0] = AesBlock.fromBytes(&new_block0_bytes);
-        d.blocks[1] = AesBlock.fromBytes(&new_block1_bytes);
+        d.blocks[0] = d.blocks[0].xorBlocks(AesBlock.fromBytes(bytes[0..16]));
+        d.blocks[1] = d.blocks[1].xorBlocks(AesBlock.fromBytes(bytes[16..32]));
     }
 
     /// Extracts the rate portion of the state as output bytes.
@@ -384,14 +349,8 @@ pub const Areion512 = struct {
     fn compress(d: *Areion512) void {
         const original_blocks = d.blocks;
         d.permute();
-        inline for (0..4) |i| {
-            const original_bytes = original_blocks[i].toBytes();
-            const permuted_bytes = d.blocks[i].toBytes();
-            var result_bytes: [16]u8 = undefined;
-            inline for (permuted_bytes, original_bytes, result_bytes[0..]) |perm, orig, *result| {
-                result.* = perm ^ orig;
-            }
-            d.blocks[i] = AesBlock.fromBytes(&result_bytes);
+        for (&d.blocks, original_blocks) |*b, original| {
+            b.* = b.xorBlocks(original);
         }
     }
 
@@ -416,73 +375,14 @@ pub const Areion512 = struct {
         return bytes;
     }
 
-    fn round(x0: *AesBlock, x1: *AesBlock, x2: *AesBlock, x3: *AesBlock, rc: AesBlock, rc1: AesBlock) void {
-        x1.* = x0.encrypt(x1.*);
-        x3.* = x2.encrypt(x3.*);
-        x0.* = x0.encryptLast(rc1);
-        x2.* = x2.encryptLast(rc).encrypt(rc1);
-    }
-
     /// Applies the 15-round Areion512 permutation in-place.
     pub fn permute(d: *Areion512) void {
-        var rcs: [rc_bytes.len]AesBlock = undefined;
-        for (&rcs, rc_bytes) |*rc, b| {
-            rc.* = AesBlock.fromBytes(&b);
-        }
-        const rc1 = AesBlock.fromBytes(&zero_block_bytes);
-
-        var i: usize = 0;
-        while (i < 12) : (i += 4) {
-            round(&d.blocks[0], &d.blocks[1], &d.blocks[2], &d.blocks[3], rcs[i + 0], rc1);
-            round(&d.blocks[1], &d.blocks[2], &d.blocks[3], &d.blocks[0], rcs[i + 1], rc1);
-            round(&d.blocks[2], &d.blocks[3], &d.blocks[0], &d.blocks[1], rcs[i + 2], rc1);
-            round(&d.blocks[3], &d.blocks[0], &d.blocks[1], &d.blocks[2], rcs[i + 3], rc1);
-        }
-
-        round(&d.blocks[0], &d.blocks[1], &d.blocks[2], &d.blocks[3], rcs[12], rc1);
-        round(&d.blocks[1], &d.blocks[2], &d.blocks[3], &d.blocks[0], rcs[13], rc1);
-        round(&d.blocks[2], &d.blocks[3], &d.blocks[0], &d.blocks[1], rcs[14], rc1);
-
-        const temp = d.blocks[0];
-        d.blocks[0] = d.blocks[3];
-        d.blocks[3] = d.blocks[2];
-        d.blocks[2] = d.blocks[1];
-        d.blocks[1] = temp;
+        d.blocks = permute512(AesBlock, d.blocks);
     }
 
     /// Applies the inverse of the Areion512 permutation.
     pub fn inversePermute(d: *Areion512) void {
-        const temp = d.blocks[0];
-        d.blocks[0] = d.blocks[1];
-        d.blocks[1] = d.blocks[2];
-        d.blocks[2] = d.blocks[3];
-        d.blocks[3] = temp;
-
-        var rcs: [rc_bytes.len]AesBlock = undefined;
-        for (&rcs, rc_bytes) |*rc, b| {
-            rc.* = AesBlock.fromBytes(&b);
-        }
-        const rc1 = AesBlock.fromBytes(&zero_block_bytes);
-
-        const invRound = struct {
-            fn f(x0: *AesBlock, x1: *AesBlock, x2: *AesBlock, x3: *AesBlock, rc: AesBlock, zero: AesBlock) void {
-                x0.* = x0.decryptLast(zero);
-                x2.* = x2.invMixColumns().decryptLast(rc).decryptLast(zero);
-                x1.* = x0.encrypt(x1.*);
-                x3.* = x2.encrypt(x3.*);
-            }
-        }.f;
-        invRound(&d.blocks[2], &d.blocks[3], &d.blocks[0], &d.blocks[1], rcs[14], rc1);
-        invRound(&d.blocks[1], &d.blocks[2], &d.blocks[3], &d.blocks[0], rcs[13], rc1);
-        invRound(&d.blocks[0], &d.blocks[1], &d.blocks[2], &d.blocks[3], rcs[12], rc1);
-
-        var i: usize = 0;
-        while (i < 12) : (i += 4) {
-            invRound(&d.blocks[3], &d.blocks[0], &d.blocks[1], &d.blocks[2], rcs[11 - i], rc1);
-            invRound(&d.blocks[2], &d.blocks[3], &d.blocks[0], &d.blocks[1], rcs[10 - i], rc1);
-            invRound(&d.blocks[1], &d.blocks[2], &d.blocks[3], &d.blocks[0], rcs[9 - i], rc1);
-            invRound(&d.blocks[0], &d.blocks[1], &d.blocks[2], &d.blocks[3], rcs[8 - i], rc1);
-        }
+        d.blocks = inversePermute512(AesBlock, d.blocks);
     }
 
     /// Computes a 32-byte Davies-Meyer hash of a fixed 64-byte input.
@@ -636,12 +536,7 @@ pub const Areion256 = struct {
 
     /// XORs input bytes into the rate portion of the state.
     pub fn absorb(d: *Areion256, bytes: [16]u8) void {
-        const block0_bytes = d.blocks[0].toBytes();
-        var new_block0_bytes: [16]u8 = undefined;
-        inline for (block0_bytes, new_block0_bytes[0..], bytes) |old, *new, input| {
-            new.* = old ^ input;
-        }
-        d.blocks[0] = AesBlock.fromBytes(&new_block0_bytes);
+        d.blocks[0] = d.blocks[0].xorBlocks(AesBlock.fromBytes(&bytes));
     }
 
     /// Extracts the rate portion of the state as output bytes.
@@ -652,14 +547,8 @@ pub const Areion256 = struct {
     fn compress(d: *Areion256) void {
         const original_blocks = d.blocks;
         d.permute();
-        inline for (0..2) |i| {
-            const original_bytes = original_blocks[i].toBytes();
-            const permuted_bytes = d.blocks[i].toBytes();
-            var result_bytes: [16]u8 = undefined;
-            inline for (permuted_bytes, original_bytes, result_bytes[0..]) |perm, orig, *result| {
-                result.* = perm ^ orig;
-            }
-            d.blocks[i] = AesBlock.fromBytes(&result_bytes);
+        for (&d.blocks, original_blocks) |*b, original| {
+            b.* = b.xorBlocks(original);
         }
     }
 
@@ -678,46 +567,12 @@ pub const Areion256 = struct {
 
     /// Applies the 10-round Areion256 permutation in-place.
     pub fn permute(d: *Areion256) void {
-        var rcs: [10]AesBlock = undefined;
-        for (&rcs, rc_bytes[0..10]) |*rc, b| {
-            rc.* = AesBlock.fromBytes(&b);
-        }
-        const rc1 = AesBlock.fromBytes(&zero_block_bytes);
-
-        inline for (rcs, 0..) |rc, r| {
-            if (r % 2 == 0) {
-                const new_x1 = d.blocks[0].encrypt(rc).encrypt(d.blocks[1]);
-                const new_x0 = d.blocks[0].encryptLast(rc1);
-                d.blocks = [2]AesBlock{ new_x0, new_x1 };
-            } else {
-                const new_x0 = d.blocks[1].encrypt(rc).encrypt(d.blocks[0]);
-                const new_x1 = d.blocks[1].encryptLast(rc1);
-                d.blocks = [2]AesBlock{ new_x0, new_x1 };
-            }
-        }
+        d.blocks = permute256(AesBlock, d.blocks);
     }
 
     /// Applies the inverse of the Areion256 permutation.
     pub fn inversePermute(d: *Areion256) void {
-        var rcs: [10]AesBlock = undefined;
-        for (&rcs, rc_bytes[0..10]) |*rc, b| {
-            rc.* = AesBlock.fromBytes(&b);
-        }
-        const rc1 = AesBlock.fromBytes(&zero_block_bytes);
-
-        var i: usize = 0;
-        while (i < 10) : (i += 2) {
-            {
-                const rc = rcs[9 - i];
-                d.blocks[1] = d.blocks[1].decryptLast(rc1);
-                d.blocks[0] = d.blocks[1].encrypt(rc).encrypt(d.blocks[0]);
-            }
-            {
-                const rc = rcs[8 - i];
-                d.blocks[0] = d.blocks[0].decryptLast(rc1);
-                d.blocks[1] = d.blocks[0].encrypt(rc).encrypt(d.blocks[1]);
-            }
-        }
+        d.blocks = inversePermute256(AesBlock, d.blocks);
     }
 
     /// Computes a 32-byte Davies-Meyer hash of a fixed 32-byte input.
